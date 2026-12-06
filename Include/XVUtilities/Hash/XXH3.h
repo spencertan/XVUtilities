@@ -32,7 +32,15 @@ Copyright (C) 2012-2020 Yann Collet
 
 #pragma once
 #include <assert.h>
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
 #include <iterator>
+#include <span>
+#include <string_view>
+#include <type_traits>
+#include <vector>
 #include <immintrin.h>
 #include "../Types.h"
 #include "../Traits/Array.h"
@@ -70,7 +78,7 @@ inline constexpr u64 STRIPE_LEN = 64;
 inline constexpr u64 SECRET_CONSUME_RATE = 8;
 inline constexpr u64 ACC_NB = STRIPE_LEN / sizeof( uint64_t );
 
-alignas( 8 ) inline constexpr u8 kSecret[SECRET_DEFAULT_SIZE] {
+alignas( 64 ) inline constexpr u8 kSecret[SECRET_DEFAULT_SIZE] {
   0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
   0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
   0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
@@ -309,7 +317,7 @@ __forceinline constexpr void Accumulate512Scalar( Ptr<u64> acc, Ptr<const u8> in
   {
     const u64 data_val = Read64( xinput + 8 * i );
     const u64 data_key = data_val ^ Read64( xsecret + i * 8 );
-    xacc[i ^ i] += data_val;
+    xacc[i ^ 1] += data_val; // swap adjacent lanes (matches the AVX2 shuffle)
     xacc[i] += Mult32to64( data_key & 0xFFFFFFFF, data_key >> 32 );
   }
 }
@@ -495,7 +503,7 @@ __forceinline constexpr void Long_Internal_Loop( Ptr<u64> acc, Ptr<const u8> inp
 
 __forceinline constexpr u64 Long_64b_Internal( Ptr<const u8> input, u64 len, Ptr<const u8> secret, u64 secret_len, Accumulate512 acc512, ScrambleAcc scramble )
 {
-  alignas( 8 ) u64 acc[ACC_NB] { PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3,
+  alignas( 64 ) u64 acc[ACC_NB] { PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3,
                              PRIME64_4, PRIME32_2, PRIME64_5, PRIME32_1 };
 
   Long_Internal_Loop( acc, input, len, secret, secret_len, acc512, scramble );
@@ -519,7 +527,7 @@ __forceinline constexpr u64 Long_64b_Seed_Internal( Ptr<const u8> input, u64 len
   if ( seed == 0 )
     return Long_64b_Internal( input, len, kSecret, sizeof( kSecret ), acc512, scramble );
 
-  alignas( 8 ) u8 secret[SECRET_DEFAULT_SIZE];
+  alignas( 64 ) u8 secret[SECRET_DEFAULT_SIZE];
   init_custom_secret( secret, seed );
   return Long_64b_Internal( input, len, secret, sizeof( secret ), acc512, scramble );
 
@@ -535,6 +543,13 @@ __declspec( noinline ) constexpr u64 Long_64b_Seed( Ptr<const u8> input, u64 len
     return Long_64b_Seed_Internal( input, len, seed, Accumulate512AVX2, ScrambleAccAVX2, InitCustomSecretAVX2 );
 }
 #pragma endregion
+
+// Types whose bytes fully determine their value: safe to hash by memory at runtime
+// and by std::bit_cast at compile time. Floating-point types are allowed explicitly
+// (they have no padding, but has_unique_object_representations is false for them).
+template <typename T>
+inline constexpr bool HashableBytes = std::is_trivially_copyable_v<T> &&
+  ( std::has_unique_object_representations_v<T> || std::is_floating_point_v<T> );
 
 __forceinline constexpr u64 XXH3_64_Internal( Ptr<const u8> input, u64 len, u64 seed, Ptr<const u8> secret, u64 secret_len, HashLong64 hash_long )
 {
@@ -556,6 +571,8 @@ template <typename T>
   requires( !Traits::Concepts::StringType<T> && !Traits::Concepts::ArrayType<T> )
 inline constexpr u64 XXH3_64( const T &obj, u64 seed = 0 )
 {
+  static_assert( Details::HashableBytes<T>, "XXH3_64: T must be trivially copyable with no padding bytes, "
+                 "otherwise the runtime hash reads indeterminate padding and will not match the compile-time hash" );
   if ( !std::is_constant_evaluated() )
     return Details::XXH3_64_Internal( std::bit_cast<Ptr<const u8>>( &obj ), sizeof( T ), seed, Details::kSecret, sizeof( Details::kSecret ), Details::Long_64b_Seed );
 
@@ -582,13 +599,17 @@ template <typename T>
 inline constexpr u64 XXH3_64( const T &arr, u64 seed = 0 )
 {
   auto arr_view = std::span( arr );
+  using Elem = std::remove_cvref_t<typename decltype( arr_view )::element_type>;
+  static_assert( Details::HashableBytes<Elem>, "XXH3_64: array element type must be trivially copyable with no padding bytes, "
+                 "otherwise the runtime hash reads indeterminate padding and will not match the compile-time hash" );
   if ( !std::is_constant_evaluated() )
     return Details::XXH3_64_Internal( std::bit_cast<Ptr<const u8>>( arr_view.data() ), arr_view.size_bytes(), seed, Details::kSecret, sizeof( Details::kSecret ), Details::Long_64b_Seed );
 
   std::vector<u8> data;
-  std::for_each( arr_view.begin(), arr_view.end(), []( auto &t )
+  std::for_each( arr_view.begin(), arr_view.end(), [&data]( const auto &t )
   {
-    auto v = std::bit_cast<std::array<u8, sizeof( t )>>( t );
+    using Elem = std::remove_cvref_t<decltype( t )>;
+    auto v = std::bit_cast<std::array<u8, sizeof( Elem )>>( t );
     std::copy( v.begin(), v.end(), std::back_inserter( data ) );
   } );
 
